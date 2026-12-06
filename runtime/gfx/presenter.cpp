@@ -686,12 +686,33 @@ void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayo
 // fit; present.
 void Presenter::present(const uint8_t* rgba, VkImage image, uint32_t width, uint32_t height, float r, float g, float b) {
     Impl& d = *impl_;
+    // Slow presents (over 20 ms) log where the time went: the lock (the renderer submits under it too), our last blit
+    // (fence), a swapchain remade, the next swapchain image (acquire), recording and submitting the blit, or
+    // vkQueuePresentKHR. Declared before the lock: it reports after the lock is released.
+    using Clock = std::chrono::steady_clock;
+    struct Timing {
+        Clock::time_point t0 = Clock::now(), last = t0;
+        double ms[6] = {};
+        void mark(int i) {
+            const auto n = Clock::now();
+            ms[i] = std::chrono::duration<double, std::milli>(n - last).count();
+            last = n;
+        }
+        ~Timing() {
+            const double total = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (total > 20.0)
+                std::printf("presenter: slow present %.1f ms (lock %.1f, fence %.1f, recreate %.1f, acquire %.1f, submit %.1f, "
+                            "queue present %.1f)\n", total, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+        }
+    } timing;
     std::lock_guard lock(d.m);
+    timing.mark(0);
     if (!d.device || !d.surface || d.suspended || d.surface_lost) return;
     const uint32_t s = d.slot;
     // the CPU-pixels path reuses one staging image: every present that may still read it must be done
     if (rgba) vkWaitForFences(d.device, Impl::kInFlight, d.fence, VK_TRUE, UINT64_MAX);
     else vkWaitForFences(d.device, 1, &d.fence[s], VK_TRUE, UINT64_MAX);
+    timing.mark(1);
     if (d.needs_recreate || !d.swapchain) {
         vkDeviceWaitIdle(d.device);
         d.destroy_swapchain();
@@ -701,8 +722,10 @@ void Presenter::present(const uint8_t* rgba, VkImage image, uint32_t width, uint
         if (!d.swapchain) return;
     }
     if (rgba && (width == 0 || height == 0 || !d.ensure_source(width, height))) rgba = nullptr;
+    timing.mark(2);
     uint32_t index = 0;
     VkResult res = vkAcquireNextImageKHR(d.device, d.swapchain, UINT64_MAX, d.acquired[s], VK_NULL_HANDLE, &index);
+    timing.mark(3);
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
         d.needs_recreate = true;
         return;
@@ -827,6 +850,7 @@ void Presenter::present(const uint8_t* rgba, VkImage image, uint32_t width, uint
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &d.render_done[index];
     vkQueueSubmit(d.queue, 1, &submit, d.fence[s]);
+    timing.mark(4);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &d.render_done[index];
@@ -834,6 +858,7 @@ void Presenter::present(const uint8_t* rgba, VkImage image, uint32_t width, uint
     pi.pSwapchains = &d.swapchain;
     pi.pImageIndices = &index;
     res = vkQueuePresentKHR(d.queue, &pi);
+    timing.mark(5);
     if (res == VK_ERROR_SURFACE_LOST_KHR) {
         std::printf("presenter: surface lost (present)\n");
         d.surface_lost = true;
