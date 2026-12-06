@@ -401,6 +401,9 @@ struct KeyReader {
 constexpr uint32_t kRegsBytes[3] = {0xD0, 0xA4, 0x4C};
 const char* kStageExt[3] = {"vert", "frag", "geom"};
 
+using Clock = std::chrono::steady_clock;
+double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+
 // ---- device resources -----------------------------------------------------------------------------------------
 struct Image {
     VkImage image = VK_NULL_HANDLE;
@@ -465,6 +468,7 @@ public:
     bool read_tv(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) override;
     bool read_target(uint32_t image, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) override;
     std::string stats() const override;
+    std::string frame_report() const override;
     std::vector<std::pair<uint32_t, uint32_t>> target_ranges() const override {
         std::vector<std::pair<uint32_t, uint32_t>> r;
         for (const auto& [addr, img] : targets_) r.emplace_back(addr, img->surf.image_size);
@@ -531,6 +535,14 @@ private:
     std::unique_ptr<Image> dummy_shadow_;
     std::set<std::string> warned_;
     uint64_t n_draws_ = 0, n_skipped_ = 0, n_uploads_ = 0, n_target_recreates_ = 0;
+    // one frame's CPU-side work that can stall it (frame_report()): work_ fills during the frame, end_frame() moves it
+    // to last_work_
+    struct FrameWork {
+        uint32_t uploads = 0, images = 0, hashes = 0, packs = 0, buffers = 0, shaders = 0, pipelines = 0;
+        uint64_t upload_bytes = 0, vertex_converts = 0, index_converts = 0;  // conversions: totals at the frame's start
+        double upload_ms = 0, image_ms = 0, hash_ms = 0, pack_ms = 0, shader_ms = 0, pipeline_ms = 0, fence_ms = 0;
+        bool arena_retired = false;
+    } work_, last_work_;
     // per-submission GPU time (timestamp queries, 2 per frame slot) and bytes streamed through alloc(), for stats()
     VkQueryPool ts_pool_ = VK_NULL_HANDLE;
     double ts_period_ns_ = 1.0;
@@ -853,7 +865,9 @@ bool VkRenderer::init(std::string* error) {
 void VkRenderer::begin() {
     if (recording_) return;
     FrameCtx& f = fc();
-    vkWaitForFences(dev_, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    const auto t0 = Clock::now();
+    vkWaitForFences(dev_, 1, &f.fence, VK_TRUE, UINT64_MAX);  // the GPU is still on the submission two frames back
+    work_.fence_ms += ms_since(t0);
     vkResetFences(dev_, 1, &f.fence);
     const uint32_t q = static_cast<uint32_t>(frame_ % 2) * 2;
     if (f.timed && ts_pool_) {
@@ -905,6 +919,7 @@ Alloc VkRenderer::alloc(VkDeviceSize size, VkDeviceSize align) {
         }
     }
     Chunk c;
+    ++work_.buffers;
     c.size = std::max<VkDeviceSize>(32ull << 20, size);
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = c.size;
@@ -938,6 +953,7 @@ Alloc VkRenderer::arena_alloc(VkDeviceSize size) {
         }
     }
     Chunk c;
+    ++work_.buffers;
     c.size = std::max<VkDeviceSize>(64ull << 20, size);
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = c.size;
@@ -957,6 +973,7 @@ Alloc VkRenderer::arena_alloc(VkDeviceSize size) {
 }
 
 void VkRenderer::retire_vertex_arena() {
+    work_.arena_retired = true;  // every static vertex and index buffer is converted again from here
     for (Chunk& c : varena_) fc().retired.push_back(c);  // freed once the current submission is done
     varena_.clear();
     varena_bytes_ = 0;
@@ -991,6 +1008,15 @@ Alloc VkRenderer::upload_static(const void* data, size_t bytes, VkPipelineStageF
 
 std::unique_ptr<Image> VkRenderer::create_image(VkFormat format, VkImageType type, uint32_t w, uint32_t h, uint32_t layers,
                                                 bool cube, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels) {
+    const auto t0 = Clock::now();
+    struct Count {  // every return path counts (vkAllocateMemory is the slow part on mobile drivers)
+        FrameWork& w;
+        Clock::time_point t0;
+        ~Count() {
+            ++w.images;
+            w.image_ms += ms_since(t0);
+        }
+    } count{work_, t0};
     auto img = std::make_unique<Image>();
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
@@ -1136,6 +1162,7 @@ uint32_t texture_levels(const GuestSurface& s) {
 // copies it into the image.
 void VkRenderer::upload_surface(Image& img, const GuestSurface& s, const FormatDesc& fd, uint32_t layers, std::vector<uint8_t>* level0,
                                 uint32_t* row_elements) {
+    const auto t0 = Clock::now();
     const addrlib::SurfaceDesc d = surface_desc(s);
     std::vector<addrlib::Level> lv;
     size_t total = 0;
@@ -1182,6 +1209,9 @@ void VkRenderer::upload_surface(Image& img, const GuestSurface& s, const FormatD
     vkCmdCopyBufferToImage(cmd(), a.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(copies.size()),
                            copies.data());
     ++n_uploads_;
+    ++work_.uploads;
+    work_.upload_bytes += total;
+    work_.upload_ms += ms_since(t0);  // mostly the detiling into staging memory
 }
 
 Image* VkRenderer::target(const GuestSurface& s, bool depth, bool upload) {
@@ -1521,10 +1551,13 @@ Image* VkRenderer::texture(const TextureBinding& t, uint32_t sampler_type) {
         img->seen_epoch = epoch;
         uint64_t h = img->hash;
         if (written) {
+            const auto t0 = Clock::now();
             ++n_texture_hashes_;
             h = hash_words(base_ + s.image, image_bytes);
             img->water = is_water_texture(h);  // h is still level 0 alone here
             if (mip_bytes) h ^= hash_words(base_ + mips, mip_bytes) * 31;
+            ++work_.hashes;
+            work_.hash_ms += ms_since(t0);
         }
         if (h != img->hash || img->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             img->hash = h;
@@ -1536,7 +1569,12 @@ Image* VkRenderer::texture(const TextureBinding& t, uint32_t sampler_type) {
             upload_surface(*img, s, fd, type == VK_IMAGE_TYPE_1D ? 1 : layers, lookup && dumping_ ? &level0 : nullptr, &row);
             img->uploaded_frame = frame_;
             if (img->replacement && (dynamic || lookup)) fc().garbage.push_back(std::move(img->replacement));  // may be in flight
-            if (lookup) replace_texture(*img, s, fd, image_bytes, level0, row);
+            if (lookup) {
+                const auto t0 = Clock::now();
+                replace_texture(*img, s, fd, image_bytes, level0, row);
+                ++work_.packs;
+                work_.pack_ms += ms_since(t0);  // CRC, and the DDS read when a pack has the texture
+            }
         }
     }
     if (img->replacement && want_packs_) {
@@ -1595,6 +1633,15 @@ ShaderInfo* VkRenderer::shader_by_key(int stage, uint64_t key) {
     auto& slot = shaders_by_key_[{stage, key}];
     if (slot) return slot.get();
     slot = std::make_unique<ShaderInfo>();
+    const auto t0 = Clock::now();
+    struct Count {
+        FrameWork& w;
+        Clock::time_point t0;
+        ~Count() {
+            ++w.shaders;
+            w.shader_ms += ms_since(t0);
+        }
+    } count{work_, t0};
     ShaderInfo& s = *slot;
     s.key = key;
     char name[64];
@@ -2477,7 +2524,10 @@ void VkRenderer::draw(const DrawState& st, const DrawCall& call) {
     const VkPipelineLayout layout = pipeline_layout(vs, ps, gs);
     VkPipeline& pipe = pipelines_[key];
     if (!pipe) {
+        const auto t0 = Clock::now();
         pipe = create_pipeline(d, layout, stages);
+        ++work_.pipelines;
+        work_.pipeline_ms += ms_since(t0);
         if (!pipe) return skip("pipeline creation failed");
         record_pipeline(key);
     }
@@ -3513,6 +3563,10 @@ Renderer::Frame VkRenderer::end_frame() {
     }
     recording_ = false;
     ++frame_;
+    last_work_ = work_;
+    work_ = {};
+    work_.vertex_converts = n_vertex_converts_;
+    work_.index_converts = n_index_converts_;
     if (want_dump_ != dumping_) {
         dumping_ = want_dump_;
         if (dumping_)  // textures already cached are dumped at their next use (a changed hash re-uploads them)
@@ -3582,6 +3636,41 @@ bool VkRenderer::read_target(uint32_t image, std::vector<uint8_t>& rgba, uint32_
     height = src.height;
     rgba.assign(a.ptr, a.ptr + bytes);
     return true;
+}
+
+std::string VkRenderer::frame_report() const {
+    const FrameWork& w = last_work_;
+    std::string s;
+    char b[96];
+    const auto add = [&](uint64_t n, const char* what, double ms) {
+        if (!n) return;
+        std::snprintf(b, sizeof b, "%s%llu %s %.1f ms", s.empty() ? "" : ", ", static_cast<unsigned long long>(n), what, ms);
+        s += b;
+    };
+    add(w.uploads, "uploads", w.upload_ms);
+    if (w.uploads) {
+        std::snprintf(b, sizeof b, " (%.1f MB)", static_cast<double>(w.upload_bytes) / (1 << 20));
+        s += b;
+    }
+    add(w.images, "new images", w.image_ms);
+    add(w.hashes, "texture hashes", w.hash_ms);
+    add(w.packs, "pack lookups", w.pack_ms);
+    add(w.shaders, "shaders loaded", w.shader_ms);
+    add(w.pipelines, "pipelines built", w.pipeline_ms);
+    // conversions: the totals moved on by the frame (the next frame's start values are in work_)
+    const uint64_t vc = work_.vertex_converts - w.vertex_converts, ic = work_.index_converts - w.index_converts;
+    if (vc || ic) {
+        std::snprintf(b, sizeof b, "%s%llu vertex + %llu index conversions", s.empty() ? "" : ", ",
+                      static_cast<unsigned long long>(vc), static_cast<unsigned long long>(ic));
+        s += b;
+    }
+    if (w.buffers) s += (s.empty() ? "" : ", ") + std::to_string(w.buffers) + " new buffers";
+    if (w.arena_retired) s += s.empty() ? "vertex cache dropped" : ", vertex cache dropped";
+    if (w.fence_ms >= 0.5) {
+        std::snprintf(b, sizeof b, "%sGPU wait %.1f ms", s.empty() ? "" : ", ", w.fence_ms);
+        s += b;
+    }
+    return s;
 }
 
 std::string VkRenderer::stats() const {

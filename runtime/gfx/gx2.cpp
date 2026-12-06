@@ -49,6 +49,11 @@ double g_target_fps = 0;
 uint32_t g_tv_mode = 0, g_tv_format = 0, g_tv_buffering = 0;
 uint32_t g_drc_mode = 0;
 const auto g_boot = std::chrono::steady_clock::now();
+// Slow-frame log (MH3U_SLOW_FRAME_MS, 0 = off): frames that took longer than that from the end of the last frame's
+// pacing to the end of their present, with what the renderer and the file reads did meanwhile. Default: 2.5 frames at
+// the paced rate, at least 20 ms (50 ms when the game paces itself).
+double g_slow_frame_ms = -1;  // < 0: the default, worked out at the first swap
+std::chrono::steady_clock::time_point g_frame_start{};  // end of the last swap's pacing sleep
 
 uint64_t now_ticks() {
     auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count();
@@ -988,6 +993,9 @@ void dump_frame(uint32_t frame) {
 GX2_FUNC(GX2SwapScanBuffers) {
     // the flip happens on a vsync: swap interval N = every Nth 60 Hz vsync (the game paces itself on this). The frame
     // is submitted and presented first and the pacing sleep comes last, so the GPU renders while this thread sleeps.
+    struct FrameStart {  // declared before pace, so destroyed after it: the next frame starts once the sleep is over
+        ~FrameStart() { g_frame_start = std::chrono::steady_clock::now(); }
+    } frame_start;
     struct PaceAtExit {
         ~PaceAtExit() {
             using namespace std::chrono;
@@ -1009,17 +1017,49 @@ GX2_FUNC(GX2SwapScanBuffers) {
         g_frame_draws.clear();
         g_last_events.swap(g_frame_events);
         g_frame_events.clear();
+        using Clock = std::chrono::steady_clock;
+        const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const auto t_swap = Clock::now();
         Renderer::Frame f;
         if (g_renderer) {
             g_renderer->set_gamepad_view(g_gamepad_view);
             f = g_renderer->end_frame();
         }
+        const auto t_submitted = Clock::now();
         if (g_renderer && n % 1800 == 0) g_renderer->save_caches();  // new pipelines survive a crash or kill
         if (rt().presenter) {
             if (f.tv_image) rt().presenter->present_vk_image(static_cast<VkImage>(f.tv_image), f.width, f.height);
             else if (!g_tv_image.empty()) rt().presenter->present_image(g_tv_image.data(), g_tv_w, g_tv_h);
             else rt().presenter->present_clear(0.08f, 0.10f, 0.14f);
         }
+        const auto t_presented = Clock::now();
+        // slow frames: "game" is everything before the swap (guest code, file reads, and the renderer recording its
+        // draws, which is where the upload/hash/pipeline times below were spent)
+        static uint64_t fs_bytes = 0, fs_us = 0;
+        static int logged = 0;
+        const uint64_t rb = rt().fs_read_bytes, ru = rt().fs_read_us;
+        if (g_slow_frame_ms < 0) {
+            g_slow_frame_ms = g_target_fps > 0 ? std::max(20.0, 2500.0 / g_target_fps) : 50.0;
+            char* e = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&e, &len, "MH3U_SLOW_FRAME_MS") == 0 && e) g_slow_frame_ms = std::strtod(e, nullptr);
+            std::free(e);
+            if (g_slow_frame_ms > 0) std::printf("gx2: logging frames slower than %.0f ms (MH3U_SLOW_FRAME_MS)\n", g_slow_frame_ms);
+        } else if (const double total = ms(g_frame_start, t_presented); g_slow_frame_ms > 0 && total > g_slow_frame_ms && logged < 400) {
+            std::string r = g_renderer ? g_renderer->frame_report() : std::string();
+            if (rb != fs_bytes) {
+                char b[80];
+                std::snprintf(b, sizeof b, "%sfile reads %.1f MB %.1f ms", r.empty() ? "" : ", ",
+                              static_cast<double>(rb - fs_bytes) / (1 << 20), static_cast<double>(ru - fs_us) / 1000.0);
+                r += b;
+            }
+            std::printf("gx2: slow frame %u: %.1f ms (game %.1f, submit %.1f, present %.1f)%s%s\n", n, total,
+                        ms(g_frame_start, t_swap), ms(t_swap, t_submitted), ms(t_submitted, t_presented), r.empty() ? "" : ": ",
+                        r.c_str());
+            if (++logged == 400) std::printf("gx2: 400 slow frames logged, no more this run\n");
+        }
+        fs_bytes = rb;
+        fs_us = ru;
         if (!g_dump_from_menu.empty() && core::g_main_menu_opened.load()) {
             for (uint32_t d : g_dump_from_menu) g_dump_frames.insert(n + d);
             std::printf("gx2: main menu open at frame %u\n", n);
