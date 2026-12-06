@@ -6,6 +6,7 @@
 #include "save_reads.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -135,16 +136,27 @@ void note_save_read(const OpenFile* f, uint32_t dest, uint64_t pos, uint64_t got
 }
 
 int32_t read_into(uint8_t* base, OpenFile* f, uint32_t dest, uint32_t size, uint32_t count) {
+    struct Count {  // time and bytes on every return path (gx2.cpp's slow-frame log)
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        uint64_t got = 0;
+        ~Count() {
+            rt().fs_read_bytes += got;
+            rt().fs_read_us += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        }
+    } timing;
     const uint64_t want = uint64_t{size} * count;
     const uint64_t pos = f->reader ? f->pos : static_cast<uint64_t>(std::max<std::streamoff>(0, f->f.tellg()));
     if (f->reader) {
         const size_t got = f->reader->read(f->pos, base + dest, static_cast<size_t>(want));
         f->pos += got;
+        timing.got = got;
         note_save_read(f, dest, pos, got);
         return size ? static_cast<int32_t>(got / size) : 0;
     }
     f->f.read(reinterpret_cast<char*>(base + dest), static_cast<std::streamsize>(want));
     const auto got = static_cast<uint64_t>(f->f.gcount());
+    timing.got = got;
     f->f.clear();
     note_save_read(f, dest, pos, got);
     return size ? static_cast<int32_t>(got / size) : 0;

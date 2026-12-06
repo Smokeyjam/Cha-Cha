@@ -40,6 +40,7 @@ struct Runtime {
     std::atomic<uint32_t> frames{0};          // GX2SwapScanBuffers calls
     uint32_t exit_after_frames = 0;           // MH3U_EXIT_AFTER_FRAMES (0 = run until closed)
     std::atomic<bool> exit_requested{false};  // set by the swap that reaches exit_after_frames
+    std::atomic<uint64_t> fs_read_bytes{0}, fs_read_us{0};  // FSReadFile* totals (any thread), for slow-frame logs
     fs::OverlayFs* vfs = nullptr;  // /vol/content, /vol/code, /vol/save
     gfx::Presenter* presenter = nullptr;  // Vulkan device (+ window unless headless); null if init failed
     std::filesystem::path data_dir;       // settings, saves, caches (runtime/boot/app_paths.h)

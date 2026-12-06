@@ -136,6 +136,10 @@ public:
     // Reads a cached render target (by guest image address) back as RGBA8, converted by a blit; for debugging.
     virtual bool read_target(uint32_t image, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) = 0;
     virtual std::string stats() const = 0;
+    // Slow-frame logs (gx2.cpp): what the frame submitted by the last end_frame() did that can take CPU time – texture
+    // uploads and content hashes, new images and buffers, vertex/index conversions, shaders and pipelines made at draw
+    // time, the wait for the GPU – as one line (empty if none of it happened).
+    virtual std::string frame_report() const = 0;
     // Guest image ranges (address, bytes) of the cached render targets, for MH3U_WATCH_TARGETS.
     virtual std::vector<std::pair<uint32_t, uint32_t>> target_ranges() const = 0;
     // Per-draw detail (shaders, attributes, textures, uniforms) for frame dumps: enable, then take the text.
