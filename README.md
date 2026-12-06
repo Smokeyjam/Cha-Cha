@@ -312,3 +312,82 @@ Cha-Cha is free software under the **GNU General Public License v3.0** ([LICENSE
 change and share it, and if you share a changed version you share its source under the same licence. Third-party
 libraries keep their own licences. The licence covers Cha-Cha's own code only, not the game: Monster Hunter 3
 Ultimate and everything translated from it remain Capcom's.
+## Importing and backing up saves (Android)
+
+Cha-Cha keeps its saves in:
+
+```
+/sdcard/Android/data/io.github.boyclinton.chacha/files/save/80000001/
+```
+
+The folder holds the standard MH3U Wii U save files: `system`, `user1`–`user3`,
+`card1`–`card3`, `cardbox`, `cec`, `phrase1`–`phrase3` and `quest1`–`quest4`.
+Saves dumped from a real Wii U (for example with SaveMii) or taken from Cemu
+(`mlc01/usr/save/00050000/10118300/user/80000001/`) can be used as they are.
+EU saves work with the US build.
+
+> **Important:** fully close Cha-Cha before you copy saves in or out. If the app
+> is still running in the background, it can write its own save data over your
+> files when it closes. You then get a mix of files that don't match, and the
+> game reports **"save data is corrupted"** when you load the character. Use
+> `am force-stop` as shown below. Swiping the app away is not always enough.
+
+You need [adb (Android SDK Platform-Tools)](https://developer.android.com/tools/releases/platform-tools)
+and USB debugging turned on in the device's Developer options.
+
+### Windows (PowerShell)
+
+```powershell
+# Point this at your adb.exe
+$adb = "C:\path\to\platform-tools\adb.exe"
+$pkg = "io.github.boyclinton.chacha"
+$save = "/sdcard/Android/data/$pkg/files/save/80000001"
+
+# Check the device is connected (accept the prompt on the device)
+& $adb devices
+
+# Back up the current saves first
+& $adb shell am force-stop $pkg
+& $adb pull "$save/." "C:\MH3U-save-backup"
+
+# Import saves (copy the files themselves, not a zip)
+& $adb shell am force-stop $pkg
+& $adb shell "mkdir -p $save"
+& $adb push "C:\path\to\your\save\." "$save/"
+
+# Check the files arrived at the right sizes
+& $adb shell "ls -la $save"
+```
+
+### Linux / macOS
+
+```sh
+pkg=io.github.boyclinton.chacha
+save=/sdcard/Android/data/$pkg/files/save/80000001
+
+adb devices
+
+# Back up
+adb shell am force-stop $pkg
+adb pull "$save/." ./MH3U-save-backup
+
+# Import
+adb shell am force-stop $pkg
+adb shell "mkdir -p $save"
+adb push ./your-save/. "$save/"
+adb shell "ls -la $save"
+```
+
+Then launch Cha-Cha and load your character.
+
+### Troubleshooting
+
+- **"Save data is corrupted" after importing:** force-stop the app and push the
+  whole save folder again from your backup. Always copy the complete set of
+  files together, never single files from different saves.
+- **Characters show in the menu but won't load:** this is the same problem. The
+  files on the device don't all come from the same save. Push the full set again
+  with the app force-stopped.
+- **Check the file sizes** with `ls -la`. `system` should be 12324 bytes and each
+  `userN` 35364 bytes. A file at 0 bytes or a different size means the copy
+  failed.
